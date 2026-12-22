@@ -54,7 +54,7 @@ from pxdbench.run import run_task
 from pxdbench.utils import convert_cifs_to_pdbs, str2bool
 
 from pxdesign.runner.dumper import DataDumper
-from pxdesign.runner.helpers import save_top_designs, use_target_template_or_not
+from pxdesign.runner.helpers import plan_top_designs, save_top_designs, use_target_template_or_not
 from pxdesign.runner.inference import InferenceRunner
 from pxdesign.runner.presets import PRESETS
 from pxdesign.utils.infer import (
@@ -117,41 +117,29 @@ class DesignPipeline(InferenceRunner):
         if DIST_WRAPPER.world_size > 1:
             torch.distributed.barrier()
 
+        use_target_template = {}
         if self.use_ptx_filter:
-            use_target_template = None
-            if DIST_WRAPPER.rank == 0:
-                task_name = list(orig_seqs.keys())[0]
-                gt_cif_path = os.path.join(
-                    self.dump_dir,
-                    task_name,
-                    f"seed_{seed}",
-                    "predictions",
-                    f"{task_name}_sample_0.cif",
-                )
-                use_target_template = use_target_template_or_not(
-                    self.configs.eval,
-                    pipeline_args,
-                    gt_cif_path,
-                    orig_seqs[task_name],
-                    task_name,
-                    os.path.join(self.configs.dump_dir, "target_pred"),
-                    device="cuda:0",
-                    seed=seed,
-                )
-            use_templ_list = DIST_WRAPPER.all_gather_object(use_target_template)
-            print("use_templ_list: ", use_templ_list)
-            use_target_template = [x for x in use_templ_list if x is not None][0]
-            print("use_target_template: ", use_target_template)
-
-            if use_target_template:
-                self.configs.eval.binder.tools.ptx.use_template = True
-                self.configs.eval.binder.tools.ptx.use_msa = False
-                self.configs.eval.binder.tools.ptx.model_name = (
-                    "protenix_mini_tmpl_v0.5.0"
-                )
-                print("[INFO] Use target template in the Protenix filter!")
-        else:
-            use_target_template = False
+            local_error = None
+            try:
+                for task_name, sequences in orig_seqs.items():
+                    gt_cif_path = os.path.join(
+                        self.dump_dir, task_name, f"seed_{seed}", "predictions",
+                        f"{task_name}_sample_0.cif",
+                    )
+                    use_target_template[task_name] = use_target_template_or_not(
+                        copy.deepcopy(self.configs.eval), pipeline_args, gt_cif_path,
+                        sequences, task_name,
+                        os.path.join(self.configs.dump_dir, "target_pred", f"run_{run_id}", task_name, f"seed_{seed}"),
+                        device=f"cuda:{DIST_WRAPPER.local_rank}", seed=seed,
+                    )
+            except Exception as exc:
+                local_error = f"{type(exc).__name__}: {exc}"
+            errors = DIST_WRAPPER.all_gather_object(local_error) if DIST_WRAPPER.world_size > 1 else [local_error]
+            if any(error is not None for error in errors):
+                raise RuntimeError(next(error for error in errors if error is not None))
+            mini_only = self.configs.eval.binder.eval_protenix_mini and not self.configs.eval.binder.eval_protenix
+            if mini_only and getattr(self.configs.eval.binder.tools.ptx_mini, "use_template", False):
+                use_target_template = {name: True for name in use_target_template}
 
         cur_progress = (
             run_id * (progress_per_infer + progress_per_eval) + progress_per_infer
@@ -182,15 +170,18 @@ class DesignPipeline(InferenceRunner):
                     "orig_seqs": orig_seqs[task_name],
                 }
             )
-        results = [
-            run_task(
-                eval_inputs[i],
-                self.configs.eval,
-                device_id=DIST_WRAPPER.local_rank,
-                seed=seed,
-            )
-            for i in range(len(eval_inputs))
-        ]
+        results = []
+        for eval_input in eval_inputs:
+            eval_config = copy.deepcopy(self.configs.eval)
+            if use_target_template.get(eval_input["name"], False):
+                mini_only = eval_config.binder.eval_protenix_mini and not eval_config.binder.eval_protenix
+                tool = eval_config.binder.tools.ptx_mini if mini_only else eval_config.binder.tools.ptx
+                if not (mini_only and getattr(tool, "use_template", False)):
+                    tool.use_template = True
+                    tool.use_msa = False
+                    tool.model_name = "protenix_mini_tmpl_v0.5.0"
+            results.append(run_task(eval_input, eval_config,
+                                    device_id=DIST_WRAPPER.local_rank, seed=seed))
         all_eval = DIST_WRAPPER.all_gather_object(results)
         all_eval = [x for sub in all_eval for x in sub]
         cur_progress = (run_id + 1) * (progress_per_infer + progress_per_eval)
@@ -321,6 +312,14 @@ def parse_args(argv=None):
     return configs, vars(pipeline_args)
 
 
+def _accumulate_original_seqs(accumulated, templates, run_idx, rank_results):
+    for seed, result, decisions in rank_results:
+        for name, sequences in result.items():
+            key = (str(run_idx), name, str(seed))
+            accumulated[key] = sequences
+            templates[key] = decisions.get(name, False)
+
+
 def detect_use_ptx_filter(configs) -> bool:
     """
     Detect whether Protenix filter is enabled in eval configs.
@@ -393,6 +392,8 @@ def main(argv=None):
 
     cumulative_success = {}  # name -> int
 
+    accumulated_orig_seqs = {}
+    accumulated_templates = {}
     for i in range(p["N_max_runs"]):
         with open(configs.input_json_path, "r") as f:
             cur_inputs = json.load(f)
@@ -409,28 +410,11 @@ def main(argv=None):
             progress_per_infer=progress_per_infer,
             progress_per_eval=progress_per_eval,
         )
+        _accumulate_original_seqs(
+            accumulated_orig_seqs, accumulated_templates, i,
+            DIST_WRAPPER.all_gather_object((local_seed, orig_seqs, use_target_template))
+        )
         assert len(cur_inputs) == len(all_eval_results)
-
-        # save meta info
-        meta_info = {"mode": "Extended" if use_ptx_filter else "Preview"}
-        if use_ptx_filter:
-            if use_target_template:
-                runner.configs.eval.binder.tools.ptx.use_template = True
-                runner.configs.eval.binder.tools.ptx.use_msa = False
-                runner.configs.eval.binder.tools.ptx.model_name = (
-                    "protenix_mini_tmpl_v0.5.0"
-                )
-                meta_info["protenix"] = "Protenix-Mini-Templ"
-            else:
-                meta_info["protenix"] = "Protenix"
-        if DIST_WRAPPER.rank == 0:
-            task_name = cur_inputs[0]["name"]
-            if DIST_WRAPPER.world_size > 1:
-                task_name = task_name[: -len("_chunk*")]
-            output_dir = os.path.join(configs.dump_dir, "design_outputs", task_name)
-            os.makedirs(output_dir, exist_ok=True)
-            with open(os.path.join(output_dir, "task_info.json"), "w") as f:
-                json.dump(meta_info, f, indent=4)
 
         # accumulate successes by SINGLE key (af2_easy_success)
         for item in all_eval_results:
@@ -460,12 +444,27 @@ def main(argv=None):
         next_inputs = [x for x in cur_inputs if x["name"] not in success_names]
         if not next_inputs or i == p["N_max_runs"] - 1:
             print("Finish all designs!")
+            plan = None
+            plan_error = [None]
+            if DIST_WRAPPER.rank == 0:
+                try:
+                    plan = plan_top_designs(p, configs, accumulated_orig_seqs, accumulated_templates)
+                except Exception as exc:
+                    plan_error[0] = (type(exc).__name__, str(exc))
+            if DIST_WRAPPER.world_size > 1:
+                torch.distributed.broadcast_object_list(plan_error, src=0)
+            if plan_error[0] is not None:
+                kind, message = plan_error[0]
+                if kind == "FileExistsError":
+                    raise FileExistsError(message)
+                raise RuntimeError(f"{kind}: {message}")
             if DIST_WRAPPER.rank == 0:
                 save_top_designs(
                     p,
                     configs,
-                    orig_seqs,
-                    use_template=use_target_template,
+                    accumulated_orig_seqs,
+                    use_template=accumulated_templates,
+                    plan=plan,
                 )
             break
 

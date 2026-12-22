@@ -3,7 +3,8 @@ import json
 import os
 import shutil
 import subprocess
-from glob import glob
+import tempfile
+from glob import escape, glob
 from pathlib import Path
 
 import numpy as np
@@ -146,6 +147,7 @@ def pre_filter_extended(
     max_success_return: int = 100,
     w_af2: float = 0.5,
     w_ptx: float = 0.5,
+    mini_only: bool = False,
 ):
     """
     Joint AF2 + Protenix ranking.
@@ -177,7 +179,11 @@ def pre_filter_extended(
     df = df.copy()
 
     # Resolve PTX column names if not explicitly specified
-    if col_ptx is None or col_ptx_basic is None or col_ptx_score is None:
+    if mini_only:
+        col_ptx = "ptx_mini_success"
+        col_ptx_basic = "ptx_mini_basic_success" if "ptx_mini_basic_success" in df.columns else None
+        col_ptx_score = "ptx_mini_iptm"
+    elif col_ptx is None or col_ptx_basic is None or col_ptx_score is None:
         auto_ptx, auto_basic, auto_score = resolve_ptx_columns(df)
         if auto_ptx is None:
             raise ValueError(
@@ -197,15 +203,19 @@ def pre_filter_extended(
         col_ptx_score,
         col_af2_score,
     ]:
+        if c is None:
+            continue
+        if mini_only and c in (col_af2_ig, col_af2_ig_easy, col_af2_score) and c not in df.columns:
+            continue
         assert c in df.columns, c
         if c in [col_af2_ig, col_af2_ig_easy, col_ptx, col_ptx_basic]:
             df[c] = df[c].astype(bool)
 
     # Aliases
-    A = df[col_af2_ig]
-    Ae = df[col_af2_ig_easy]
+    A = df[col_af2_ig] if col_af2_ig in df else pd.Series(False, index=df.index)
+    Ae = df[col_af2_ig_easy] if col_af2_ig_easy in df else pd.Series(False, index=df.index)
     P = df[col_ptx]
-    Pb = df[col_ptx_basic]
+    Pb = df[col_ptx_basic] if col_ptx_basic is not None else pd.Series(False, index=df.index)
 
     # Bucket assignment for SUCCESS rows (1..8), FAILED = 9
     conds = [
@@ -231,7 +241,7 @@ def pre_filter_extended(
     df["tie_score"] = np.where(
         ptx_like,
         df[col_ptx_score].astype(float),
-        np.where(af2_like, -df[col_af2_score].astype(float), np.nan),
+        np.where(af2_like, -df[col_af2_score].astype(float) if col_af2_score in df else np.nan, np.nan),
     )
 
     # STEP 1: successes (up to max_success_return)
@@ -265,9 +275,8 @@ def pre_filter_extended(
         return ranks.reindex(series.index)
 
     # r_af2: lower AF2 score is better (ascending=True)
-    failed_df["_r_af2"] = ordinal_rank(
-        failed_df[col_af2_score].astype(float), ascending=True
-    )
+    failed_df["_r_af2"] = (ordinal_rank(failed_df[col_af2_score].astype(float), ascending=True)
+                            if col_af2_score in failed_df else 0.0)
     # r_ptx: higher PTX score is better (ascending=False)
     failed_df["_r_ptx"] = ordinal_rank(
         failed_df[col_ptx_score].astype(float), ascending=False
@@ -330,16 +339,30 @@ def infer_mode_from_df(df: pd.DataFrame) -> str:
         use 'extended' ranking.
       - Otherwise, use 'preview' (AF2-only ranking).
     """
-    col_ptx, col_ptx_basic, col_ptx_score = resolve_ptx_columns(df)
-    has_ptx = (
-        col_ptx is not None and col_ptx_basic is not None and col_ptx_score is not None
-    )
-    return "extended" if has_ptx else "preview"
+    if all(c in df.columns for c in ("ptx_success", "ptx_basic_success", "ptx_iptm")):
+        return "extended"
+    mini = {"ptx_mini_success", "ptx_mini_iptm"}
+    if mini.issubset(df.columns):
+        scores = pd.to_numeric(df["ptx_mini_iptm"], errors="coerce")
+        if df["ptx_mini_success"].isna().any() or not np.isfinite(scores).all():
+            raise ValueError("Mini ranking requires nonmissing success and numeric score for every candidate")
+        return "mini"
+    if mini.intersection(df.columns):
+        raise ValueError("Mini ranking requires both ptx_mini_success and ptx_mini_iptm")
+    return "preview"
 
 
 # ============================================================================
 # Writing designs, summaries, and difficulty figures
 # ============================================================================
+
+
+def _output_task_name(task_name):
+    if DIST_WRAPPER.world_size > 1:
+        root, separator, suffix = task_name.rpartition("_chunk")
+        if separator and suffix.isdecimal():
+            return root
+    return task_name
 
 
 def process_preview_results(
@@ -362,8 +385,7 @@ def process_preview_results(
     if selected_df.empty:
         return
     task_name = selected_df["task_name"].iloc[0]
-    if DIST_WRAPPER.world_size > 1:
-        task_name = task_name[: -len("_chunk*")]
+    task_name = _output_task_name(task_name)
     df = selected_df.copy()
 
     # Save original design CIFs
@@ -410,8 +432,9 @@ def process_extended_results(
     selected_df: pd.DataFrame,
     base_dir: str,
     output_dir: str,
-    orig_seqs: list,
+    orig_seqs: dict,
     configs_eval,
+    mini_only=False,
 ):
     """
     Serialize designs for extended runs (AF2 + PTX).
@@ -434,20 +457,62 @@ def process_extended_results(
     if selected_df.empty:
         return
     task_name = selected_df["task_name"].iloc[0]
-    if DIST_WRAPPER.world_size > 1:
-        task_name = task_name[: -len("_chunk*")]
-
-    # Optional PTX rerun for pass_ptx rows
-    if "pass_ptx" in selected_df.columns and selected_df["pass_ptx"].any():
-        _ = rerun_ptx(
-            selected_df[selected_df["pass_ptx"]],
-            base_dir,
-            task_name,
-            orig_seqs,
-            copy.deepcopy(configs_eval),
-        )
+    task_name = _output_task_name(task_name)
 
     df = selected_df.copy()
+    # The original PTX columns are screening scores and remain unchanged.
+    # Final scores belong to the separately rerun structure.
+    final_dirs = {}
+    if "pass_ptx" in df.columns and df["pass_ptx"].any():
+        selected_ptx = df[df["pass_ptx"]]
+        names = [_final_ptx_name(row) for _, row in selected_ptx.iterrows()]
+        if len(names) != len(set(names)):
+            raise ValueError("Selected Protenix rerun identities are not unique")
+        batches = []
+        for idx, row in selected_ptx.iterrows():
+            key = (str(row["run_idx"]), row["task_name"], str(row["seed"]))
+            sequences = orig_seqs[key]
+            for batch in batches:
+                if batch["sequences"] == sequences and batch["template"] == row["ptx_use_template"]:
+                    batch["indices"].append(idx)
+                    break
+            else:
+                batches.append({"sequences": sequences, "template": row["ptx_use_template"], "indices": [idx]})
+        for batch in batches:
+            subset = selected_ptx.loc[batch["indices"]]
+            batch_names = [_final_ptx_name(row) for _, row in subset.iterrows()]
+            eval_config = copy.deepcopy(configs_eval)
+            if batch["template"]:
+                tool = eval_config.binder.tools.ptx_mini if mini_only else eval_config.binder.tools.ptx
+                if not (mini_only and getattr(tool, "use_template", False)):
+                    tool.use_template = True
+                    tool.use_msa = False
+                    tool.model_name = "protenix_mini_tmpl_v0.5.0"
+            result = rerun_ptx(subset, base_dir, task_name, batch["sequences"], eval_config, mini_only=mini_only)
+            final_dir = result[0]["final_output_dir"]
+            rerun = pd.read_csv(result[0]["sample_save_path"], keep_default_na=False)
+            if not {"name", "seq_idx", "sequence"}.issubset(rerun.columns):
+                raise ValueError("Protenix rerun results have no complete identity")
+            if mini_only and ("ptx_mini_iptm" not in rerun.columns or not np.isfinite(pd.to_numeric(rerun["ptx_mini_iptm"], errors="coerce")).all()):
+                raise ValueError("Mini rerun requires a numeric ptx_mini_iptm for each candidate")
+            if (rerun["seq_idx"] != 0).any() or rerun["name"].duplicated().any() or set(rerun["name"]) != set(batch_names):
+                raise ValueError("Protenix rerun results do not match selected candidates")
+            rerun = rerun.set_index("name")
+            for (idx, row), name in zip(subset.iterrows(), batch_names):
+                final_dirs[name] = final_dir
+                if str(rerun.loc[name, "sequence"]) != str(row["sequence"]):
+                    raise ValueError("Protenix rerun sequence does not match selected candidate")
+                structures = glob(os.path.join(
+                    final_dir, "ptx_mini_pred" if mini_only else "ptx_pred", escape(name) + "_seq0", "seed_*",
+                    "predictions", escape(name) + "*.cif",
+                ))
+                if len(structures) != 1:
+                    raise ValueError("Protenix rerun must provide exactly one structure per candidate")
+                for metric in ("plddt", "ptm_binder", "ptm_target", "iptm", "ptm", "iptm_binder", "pred_design_rmsd"):
+                    source = ("ptx_mini_" if mini_only else "ptx_") + metric
+                    if source in rerun:
+                        df.loc[idx, ("ptx_mini_final_" if mini_only else "ptx_final_") + metric] = pd.to_numeric(rerun.loc[name, source], errors="coerce")
+
     for _, task in df.iterrows():
         save_design_cif(
             task,
@@ -470,14 +535,15 @@ def process_extended_results(
             )
             chosen_type, chosen_path = "af2", AF2_SUBDIR
         if task.get("pass_ptx", False):
+            task["ptx_final_name"] = _final_ptx_name(task)
             save_ptx_docked(
                 task,
-                os.path.join(base_dir, "ptx_final_outputs", task_name),
+                final_dirs[_final_ptx_name(task)],
                 os.path.join(output_dir, task_name),
-                output_subdir=PTX_SUBDIR,
-                is_large=True,
+                output_subdir="passing-Protenix-Mini" if mini_only else PTX_SUBDIR,
+                is_large=not mini_only,
             )
-            chosen_type, chosen_path = "ptx", PTX_SUBDIR
+            chosen_type, chosen_path = ("ptx_mini", "passing-Protenix-Mini") if mini_only else ("ptx", PTX_SUBDIR)
 
         chosen_path = os.path.join(chosen_path, f"rank_{task['rank']}.cif")
         assert os.path.exists(os.path.join(output_dir, task_name, chosen_path))
@@ -497,7 +563,7 @@ def process_extended_results(
     return os.path.join(output_dir, task_name)
 
 
-def save_difficulty_fig(df, mode, save_dir, use_template=False):
+def save_difficulty_fig(df, mode, save_dir, use_template=False, suffix=""):
     """
     Render a difficulty figure for the server UI.
 
@@ -538,7 +604,7 @@ def save_difficulty_fig(df, mode, save_dir, use_template=False):
             "--length",
             f"{length}",
             "--save_path",
-            os.path.join(save_dir, "server_extended_mode.png"),
+            os.path.join(save_dir, f"server_extended_mode{suffix}.png"),
         ]
         subprocess.run(cmd, check=True)
     else:
@@ -560,7 +626,7 @@ def save_difficulty_fig(df, mode, save_dir, use_template=False):
         subprocess.run(cmd, check=True)
 
 
-def save_top_designs(p, configs, orig_seqs, use_template=False):
+def plan_top_designs(p, configs, orig_seqs, use_template=False):
     """
     Collect all sample-level CSVs, decide which ranking mode to use, and
     write out top designs + difficulty figure.
@@ -577,60 +643,118 @@ def save_top_designs(p, configs, orig_seqs, use_template=False):
       6) Call `save_difficulty_fig` with the actual mode used.
     """
     output_dir = os.path.join(configs.dump_dir, "design_outputs")
-    os.makedirs(output_dir, exist_ok=True)
 
     # Collect per-sample CSVs for final selection/serialization
     merged_df = collect_sample_csvs(configs.dump_dir)
     merged_df = convert_strlist_col(merged_df)
     merged_df = merged_df.dropna(axis=1, how="all")
     if merged_df.empty:
-        return
+        return output_dir, []
 
-    merged_df.to_csv(os.path.join(configs.dump_dir, "all_summary.csv"), index=False)
+    if p["return_topk"] < 0:
+        raise ValueError("return_topk must be nonnegative")
+    if p["return_topk"] == 0:
+        return output_dir, []
+    groups = merged_df.groupby(merged_df["task_name"].map(_output_task_name), sort=False)
+    planned = []
+    for task_name, group in groups:
+        group = group.dropna(axis=1, how="all").reset_index(drop=True)
+        mode_used = infer_mode_from_df(group)
+        if mode_used in ("extended", "mini"):
+            keys = [(str(row["run_idx"]), row["task_name"], str(row["seed"]))
+                    for _, row in group.iterrows()]
+            if any(key not in use_template or key not in orig_seqs for key in keys):
+                raise ValueError("Cannot rerun an extended result without its source sequence and template metadata")
+            group["ptx_use_template"] = [use_template[key] for key in keys]
+        if mode_used == "preview":
+            selected = pre_filter_preview(
+                group, min_total_return=p["min_total_return"],
+                max_success_return=p["max_success_return"],
+                rmsd_col="af2_complex_pred_design_rmsd",
+            )
+        else:
+            selected = pre_filter_extended(
+                group, min_total_return=p["min_total_return"],
+                max_success_return=p["max_success_return"],
+                w_af2=p["extended_w_af2"], w_ptx=p["extended_w_ptx"],
+                mini_only=mode_used == "mini",
+            )
+        selected = selected.head(p["return_topk"])
+        planned.append((group, mode_used, selected))
 
-    # Decide ranking mode based on presence of PTX columns
-    mode_used = infer_mode_from_df(merged_df)
+    # Check only paths that this invocation will publish, before writing any
+    # task result or starting a final Protenix rerun.
+    targets = []
+    for group, mode_used, selected in planned:
+        if selected.empty:
+            continue
+        task_name = _output_task_name(selected["task_name"].iloc[0])
+        task_dir = os.path.join(output_dir, task_name)
+        targets.extend([os.path.join(task_dir, "summary.csv"),
+                        os.path.join(task_dir, "task_info.json")])
+        for _, row in selected.iterrows():
+            name = f"rank_{row['rank']}.cif"
+            targets.append(os.path.join(task_dir, ORIG_SUBDIR, name))
+            if row.get("pass_af2", False):
+                targets.append(os.path.join(task_dir, AF2_SUBDIR, name))
+            if row.get("pass_ptx", False):
+                targets.append(os.path.join(task_dir, "passing-Protenix-Mini" if mode_used == "mini" else PTX_SUBDIR, name))
+        if mode_used == "preview" or (mode_used == "mini" and {"unscaled_i_pAE", "af2_easy_success"}.issubset(group.columns)):
+            targets.append(os.path.join(task_dir, "server_preview_mode.png"))
+        elif mode_used == "extended":
+            decisions = group["ptx_use_template"].unique()
+            suffixes = [""] if len(decisions) == 1 else [
+                "_with_template" if d else "_without_template" for d in decisions
+            ]
+            targets.extend(os.path.join(task_dir, f"server_extended_mode{s}.png") for s in suffixes)
+    conflicts = [path for path in targets if os.path.lexists(path)]
+    for path in targets:
+        parent = os.path.dirname(path)
+        while parent.startswith(output_dir + os.sep) or parent == output_dir:
+            if os.path.lexists(parent) and not os.path.isdir(parent):
+                conflicts.append(parent)
+            if parent == output_dir:
+                break
+            parent = os.path.dirname(parent)
+    if conflicts:
+        raise FileExistsError(f"Refusing to overwrite existing result: {conflicts[0]}")
 
-    if mode_used == "preview":
-        pre_filtered = pre_filter_preview(
-            merged_df,
-            min_total_return=p["min_total_return"],
-            max_success_return=p["max_success_return"],
-            rmsd_col="af2_complex_pred_design_rmsd",
-        )
-        pre_filtered.to_csv(
-            os.path.join(configs.dump_dir, "filtered_summary.csv"), index=False
-        )
+    return output_dir, planned
 
-        save_dir = process_preview_results(pre_filtered, configs.dump_dir, output_dir)
 
-    elif mode_used == "extended":
-        pre_filtered = pre_filter_extended(
-            merged_df,
-            min_total_return=p["min_total_return"],
-            max_success_return=p["max_success_return"],
-            w_af2=p["extended_w_af2"],
-            w_ptx=p["extended_w_ptx"],
-        )
-        pre_filtered.to_csv(
-            os.path.join(configs.dump_dir, "filtered_summary.csv"), index=False
-        )
-
-        save_dir = process_extended_results(
-            pre_filtered,
-            configs.dump_dir,
-            output_dir,
-            orig_seqs=list(orig_seqs.values())[0],
-            configs_eval=configs.eval,
-        )
-    else:
-        raise ValueError(f"Unknown mode_used={mode_used!r}")
-
-    # Save difficulty figure based on the mode actually used
-    save_difficulty_fig(merged_df, mode_used, save_dir, use_template)
-
-    # Clean unnecessary files
-    cleanup_outputs(configs.dump_dir)
+def save_top_designs(p, configs, orig_seqs, use_template=False, plan=None):
+    if plan is None:
+        plan = plan_top_designs(p, configs, orig_seqs, use_template)
+    output_dir, planned = plan
+    for group, mode_used, selected in planned:
+        if selected.empty:
+            continue
+        if mode_used == "preview":
+            save_dir = process_preview_results(selected, configs.dump_dir, output_dir)
+        else:
+            save_dir = process_extended_results(selected, configs.dump_dir, output_dir, orig_seqs, configs.eval, mini_only=mode_used == "mini")
+        meta = {"mode": "Extended" if mode_used == "extended" else "Preview"}
+        if mode_used == "extended":
+            values = group["ptx_use_template"].unique()
+            meta["protenix"] = ("Mixed" if len(values) > 1 else
+                                "Protenix-Mini-Templ" if values[0] else "Protenix")
+        elif mode_used == "mini":
+            meta = {"mode": "Mini", "protenix": "Protenix-Mini",
+                    "mini_strict_success_rate": float(group["ptx_mini_success"].astype(bool).mean()),
+                    "difficulty": ("AF2-only; no mini calibration" if {"unscaled_i_pAE", "af2_easy_success"}.issubset(group.columns)
+                                   else "No AF2 or mini difficulty calibration")}
+        with open(os.path.join(save_dir, "task_info.json"), "w") as f:
+            json.dump(meta, f, indent=4)
+        decisions = group["ptx_use_template"].unique() if mode_used == "extended" else [False]
+        if mode_used == "mini" and not {"unscaled_i_pAE", "af2_easy_success"}.issubset(group.columns):
+            continue
+        if len(decisions) == 1:
+            save_difficulty_fig(group, "preview" if mode_used == "mini" else mode_used, save_dir, bool(decisions[0]))
+        else:
+            for decision in decisions:
+                subset = group[group["ptx_use_template"] == decision].reset_index(drop=True)
+                suffix = "_with_template" if decision else "_without_template"
+                save_difficulty_fig(subset, mode_used, save_dir, bool(decision), suffix)
 
 
 # ============================================================================
@@ -783,12 +907,17 @@ def use_target_template_or_not(
 # ============================================================================
 
 
+def _final_ptx_name(row):
+    return f"run_{row['run_idx']}_seed_{row['seed']}_{row['name']}_seq{row['seq_idx']}"
+
+
 def rerun_ptx(
     result_df: pd.DataFrame,
     base_dir: str,
     task_name: str,
     orig_seqs: list,
     configs_eval,
+    mini_only=False,
 ):
     """
     Rerun the full Protenix filter on a subset of designs and write outputs.
@@ -802,8 +931,9 @@ def rerun_ptx(
       - Configure eval to run only the full Protenix filter.
       - Run `run_task` once (num_seqs=1) and return the eval results list.
     """
-    final_tmp_dir = os.path.join(base_dir, "ptx_final_outputs", task_name)
-    os.makedirs(final_tmp_dir, exist_ok=True)
+    final_root = os.path.join(base_dir, "ptx_final_outputs")
+    os.makedirs(final_root, exist_ok=True)
+    final_tmp_dir = tempfile.mkdtemp(prefix="rerun-", dir=final_root)
 
     pdb_name_to_binder_seq_list = {}
     for _, row in result_df.iterrows():
@@ -815,7 +945,7 @@ def rerun_ptx(
             "predictions",
             row["name"] + ".cif",
         )
-        dst_name = f"run_{row['run_idx']}_{row['name']}_seq{row['seq_idx']}"
+        dst_name = _final_ptx_name(row)
         dst = os.path.join(final_tmp_dir, dst_name + ".cif")
         shutil.copy(src, dst)
         pdb_name_to_binder_seq_list[dst_name] = [row["sequence"]]
@@ -833,16 +963,20 @@ def rerun_ptx(
         "pdb_name_to_binder_seq_list": pdb_name_to_binder_seq_list,
     }
 
-    configs_eval.binder.eval_protenix_mini = False
-    configs_eval.binder.eval_protenix = True
+    configs_eval.binder.eval_protenix_mini = mini_only
+    configs_eval.binder.eval_protenix = not mini_only
     configs_eval.binder.eval_complex = False
     configs_eval.binder.eval_binder_monomer = False
     configs_eval.binder.use_binder_seq_list = True
     configs_eval.binder.tools.ptx_mini.N_step = 20
+    if mini_only:
+        configs_eval.binder.tools.ptx_mini.N_sample = 1
     configs_eval.binder.tools.ptx.N_step = 20
     configs_eval.binder.num_seqs = 1
 
-    return [run_task(eval_inputs, configs_eval, seed=2025)]
+    result = run_task(eval_inputs, configs_eval, seed=2025)
+    result["final_output_dir"] = final_tmp_dir
+    return [result]
 
 
 # ============================================================================

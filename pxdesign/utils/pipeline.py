@@ -20,7 +20,7 @@ Utility helpers & constants for the design pipeline.
 import ast
 import os
 import sys
-from glob import glob
+from glob import escape, glob
 from pathlib import Path
 
 import numpy as np
@@ -216,15 +216,15 @@ def save_ptx_docked(
 ) -> str:
     """Write Protenix-docked CIF (with hotspot-based chain permutation)."""
     sample_name, rank = task["name"], task["rank"]
-    ptx_redocked_name = f"run_{task['run_idx']}_{task['name']}_seq{task['seq_idx']}"
+    ptx_redocked_name = task.get("ptx_final_name", f"run_{task['run_idx']}_{task['name']}_seq{task['seq_idx']}")
     matches = glob(
         os.path.join(
             base_dir,
             "ptx_pred" if is_large else "ptx_mini_pred",
-            ptx_redocked_name + "_seq0",
+            escape(ptx_redocked_name) + "_seq0",
             "seed_*",
             "predictions",
-            f"{ptx_redocked_name}*.cif",
+            escape(ptx_redocked_name) + "*.cif",
         )
     )
     if len(matches) != 1:
@@ -253,6 +253,7 @@ def trim_summary_df(df: pd.DataFrame) -> pd.DataFrame:
         "pred_design_rmsd",
     ]
     ptx_cols = ["ptx_" + m for m in base_metrics]
+    ptx_final_cols = ["ptx_final_" + m for m in base_metrics]
     ptx_mini_cols = ["ptx_mini_" + m for m in base_metrics]
     columns_to_keep = (
         [
@@ -263,6 +264,7 @@ def trim_summary_df(df: pd.DataFrame) -> pd.DataFrame:
             "af2_opt_success",
             "ptx_success",
             "ptx_basic_success",
+            "ptx_use_template",
             "pLDDT",
             "pTM",
             "i_pTM",
@@ -276,6 +278,7 @@ def trim_summary_df(df: pd.DataFrame) -> pd.DataFrame:
             "af2_complex_pred_design_rmsd",
         ]
         + ptx_cols
+        + ptx_final_cols
         + ptx_mini_cols
         + ["alpha", "beta", "loop", "Rg", "chosen_struct_type", "chosen_struct_path"]
     )

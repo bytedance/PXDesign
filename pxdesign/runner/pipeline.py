@@ -137,6 +137,9 @@ class DesignPipeline(InferenceRunner):
             errors = DIST_WRAPPER.all_gather_object(local_error) if DIST_WRAPPER.world_size > 1 else [local_error]
             if any(error is not None for error in errors):
                 raise RuntimeError(next(error for error in errors if error is not None))
+            mini_only = self.configs.eval.binder.eval_protenix_mini and not self.configs.eval.binder.eval_protenix
+            if mini_only and getattr(self.configs.eval.binder.tools.ptx_mini, "use_template", False):
+                use_target_template = {name: True for name in use_target_template}
 
         cur_progress = (
             run_id * (progress_per_infer + progress_per_eval) + progress_per_infer
@@ -171,9 +174,12 @@ class DesignPipeline(InferenceRunner):
         for eval_input in eval_inputs:
             eval_config = copy.deepcopy(self.configs.eval)
             if use_target_template.get(eval_input["name"], False):
-                eval_config.binder.tools.ptx.use_template = True
-                eval_config.binder.tools.ptx.use_msa = False
-                eval_config.binder.tools.ptx.model_name = "protenix_mini_tmpl_v0.5.0"
+                mini_only = eval_config.binder.eval_protenix_mini and not eval_config.binder.eval_protenix
+                tool = eval_config.binder.tools.ptx_mini if mini_only else eval_config.binder.tools.ptx
+                if not (mini_only and getattr(tool, "use_template", False)):
+                    tool.use_template = True
+                    tool.use_msa = False
+                    tool.model_name = "protenix_mini_tmpl_v0.5.0"
             results.append(run_task(eval_input, eval_config,
                                     device_id=DIST_WRAPPER.local_rank, seed=seed))
         all_eval = DIST_WRAPPER.all_gather_object(results)

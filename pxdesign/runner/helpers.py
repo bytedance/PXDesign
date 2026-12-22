@@ -147,6 +147,7 @@ def pre_filter_extended(
     max_success_return: int = 100,
     w_af2: float = 0.5,
     w_ptx: float = 0.5,
+    mini_only: bool = False,
 ):
     """
     Joint AF2 + Protenix ranking.
@@ -178,7 +179,11 @@ def pre_filter_extended(
     df = df.copy()
 
     # Resolve PTX column names if not explicitly specified
-    if col_ptx is None or col_ptx_basic is None or col_ptx_score is None:
+    if mini_only:
+        col_ptx = "ptx_mini_success"
+        col_ptx_basic = "ptx_mini_basic_success" if "ptx_mini_basic_success" in df.columns else None
+        col_ptx_score = "ptx_mini_iptm"
+    elif col_ptx is None or col_ptx_basic is None or col_ptx_score is None:
         auto_ptx, auto_basic, auto_score = resolve_ptx_columns(df)
         if auto_ptx is None:
             raise ValueError(
@@ -198,15 +203,19 @@ def pre_filter_extended(
         col_ptx_score,
         col_af2_score,
     ]:
+        if c is None:
+            continue
+        if mini_only and c in (col_af2_ig, col_af2_ig_easy, col_af2_score) and c not in df.columns:
+            continue
         assert c in df.columns, c
         if c in [col_af2_ig, col_af2_ig_easy, col_ptx, col_ptx_basic]:
             df[c] = df[c].astype(bool)
 
     # Aliases
-    A = df[col_af2_ig]
-    Ae = df[col_af2_ig_easy]
+    A = df[col_af2_ig] if col_af2_ig in df else pd.Series(False, index=df.index)
+    Ae = df[col_af2_ig_easy] if col_af2_ig_easy in df else pd.Series(False, index=df.index)
     P = df[col_ptx]
-    Pb = df[col_ptx_basic]
+    Pb = df[col_ptx_basic] if col_ptx_basic is not None else pd.Series(False, index=df.index)
 
     # Bucket assignment for SUCCESS rows (1..8), FAILED = 9
     conds = [
@@ -232,7 +241,7 @@ def pre_filter_extended(
     df["tie_score"] = np.where(
         ptx_like,
         df[col_ptx_score].astype(float),
-        np.where(af2_like, -df[col_af2_score].astype(float), np.nan),
+        np.where(af2_like, -df[col_af2_score].astype(float) if col_af2_score in df else np.nan, np.nan),
     )
 
     # STEP 1: successes (up to max_success_return)
@@ -266,9 +275,8 @@ def pre_filter_extended(
         return ranks.reindex(series.index)
 
     # r_af2: lower AF2 score is better (ascending=True)
-    failed_df["_r_af2"] = ordinal_rank(
-        failed_df[col_af2_score].astype(float), ascending=True
-    )
+    failed_df["_r_af2"] = (ordinal_rank(failed_df[col_af2_score].astype(float), ascending=True)
+                            if col_af2_score in failed_df else 0.0)
     # r_ptx: higher PTX score is better (ascending=False)
     failed_df["_r_ptx"] = ordinal_rank(
         failed_df[col_ptx_score].astype(float), ascending=False
@@ -331,11 +339,17 @@ def infer_mode_from_df(df: pd.DataFrame) -> str:
         use 'extended' ranking.
       - Otherwise, use 'preview' (AF2-only ranking).
     """
-    col_ptx, col_ptx_basic, col_ptx_score = resolve_ptx_columns(df)
-    has_ptx = (
-        col_ptx is not None and col_ptx_basic is not None and col_ptx_score is not None
-    )
-    return "extended" if has_ptx else "preview"
+    if all(c in df.columns for c in ("ptx_success", "ptx_basic_success", "ptx_iptm")):
+        return "extended"
+    mini = {"ptx_mini_success", "ptx_mini_iptm"}
+    if mini.issubset(df.columns):
+        scores = pd.to_numeric(df["ptx_mini_iptm"], errors="coerce")
+        if df["ptx_mini_success"].isna().any() or not np.isfinite(scores).all():
+            raise ValueError("Mini ranking requires nonmissing success and numeric score for every candidate")
+        return "mini"
+    if mini.intersection(df.columns):
+        raise ValueError("Mini ranking requires both ptx_mini_success and ptx_mini_iptm")
+    return "preview"
 
 
 # ============================================================================
@@ -420,6 +434,7 @@ def process_extended_results(
     output_dir: str,
     orig_seqs: dict,
     configs_eval,
+    mini_only=False,
 ):
     """
     Serialize designs for extended runs (AF2 + PTX).
@@ -468,14 +483,18 @@ def process_extended_results(
             batch_names = [_final_ptx_name(row) for _, row in subset.iterrows()]
             eval_config = copy.deepcopy(configs_eval)
             if batch["template"]:
-                eval_config.binder.tools.ptx.use_template = True
-                eval_config.binder.tools.ptx.use_msa = False
-                eval_config.binder.tools.ptx.model_name = "protenix_mini_tmpl_v0.5.0"
-            result = rerun_ptx(subset, base_dir, task_name, batch["sequences"], eval_config)
+                tool = eval_config.binder.tools.ptx_mini if mini_only else eval_config.binder.tools.ptx
+                if not (mini_only and getattr(tool, "use_template", False)):
+                    tool.use_template = True
+                    tool.use_msa = False
+                    tool.model_name = "protenix_mini_tmpl_v0.5.0"
+            result = rerun_ptx(subset, base_dir, task_name, batch["sequences"], eval_config, mini_only=mini_only)
             final_dir = result[0]["final_output_dir"]
             rerun = pd.read_csv(result[0]["sample_save_path"], keep_default_na=False)
             if not {"name", "seq_idx", "sequence"}.issubset(rerun.columns):
                 raise ValueError("Protenix rerun results have no complete identity")
+            if mini_only and ("ptx_mini_iptm" not in rerun.columns or not np.isfinite(pd.to_numeric(rerun["ptx_mini_iptm"], errors="coerce")).all()):
+                raise ValueError("Mini rerun requires a numeric ptx_mini_iptm for each candidate")
             if (rerun["seq_idx"] != 0).any() or rerun["name"].duplicated().any() or set(rerun["name"]) != set(batch_names):
                 raise ValueError("Protenix rerun results do not match selected candidates")
             rerun = rerun.set_index("name")
@@ -484,15 +503,15 @@ def process_extended_results(
                 if str(rerun.loc[name, "sequence"]) != str(row["sequence"]):
                     raise ValueError("Protenix rerun sequence does not match selected candidate")
                 structures = glob(os.path.join(
-                    final_dir, "ptx_pred", escape(name) + "_seq0", "seed_*",
+                    final_dir, "ptx_mini_pred" if mini_only else "ptx_pred", escape(name) + "_seq0", "seed_*",
                     "predictions", escape(name) + "*.cif",
                 ))
                 if len(structures) != 1:
                     raise ValueError("Protenix rerun must provide exactly one structure per candidate")
                 for metric in ("plddt", "ptm_binder", "ptm_target", "iptm", "ptm", "iptm_binder", "pred_design_rmsd"):
-                    source = "ptx_" + metric
+                    source = ("ptx_mini_" if mini_only else "ptx_") + metric
                     if source in rerun:
-                        df.loc[idx, "ptx_final_" + metric] = pd.to_numeric(rerun.loc[name, source], errors="coerce")
+                        df.loc[idx, ("ptx_mini_final_" if mini_only else "ptx_final_") + metric] = pd.to_numeric(rerun.loc[name, source], errors="coerce")
 
     for _, task in df.iterrows():
         save_design_cif(
@@ -521,10 +540,10 @@ def process_extended_results(
                 task,
                 final_dirs[_final_ptx_name(task)],
                 os.path.join(output_dir, task_name),
-                output_subdir=PTX_SUBDIR,
-                is_large=True,
+                output_subdir="passing-Protenix-Mini" if mini_only else PTX_SUBDIR,
+                is_large=not mini_only,
             )
-            chosen_type, chosen_path = "ptx", PTX_SUBDIR
+            chosen_type, chosen_path = ("ptx_mini", "passing-Protenix-Mini") if mini_only else ("ptx", PTX_SUBDIR)
 
         chosen_path = os.path.join(chosen_path, f"rank_{task['rank']}.cif")
         assert os.path.exists(os.path.join(output_dir, task_name, chosen_path))
@@ -641,7 +660,7 @@ def plan_top_designs(p, configs, orig_seqs, use_template=False):
     for task_name, group in groups:
         group = group.dropna(axis=1, how="all").reset_index(drop=True)
         mode_used = infer_mode_from_df(group)
-        if mode_used == "extended":
+        if mode_used in ("extended", "mini"):
             keys = [(str(row["run_idx"]), row["task_name"], str(row["seed"]))
                     for _, row in group.iterrows()]
             if any(key not in use_template or key not in orig_seqs for key in keys):
@@ -658,6 +677,7 @@ def plan_top_designs(p, configs, orig_seqs, use_template=False):
                 group, min_total_return=p["min_total_return"],
                 max_success_return=p["max_success_return"],
                 w_af2=p["extended_w_af2"], w_ptx=p["extended_w_ptx"],
+                mini_only=mode_used == "mini",
             )
         selected = selected.head(p["return_topk"])
         planned.append((group, mode_used, selected))
@@ -678,10 +698,10 @@ def plan_top_designs(p, configs, orig_seqs, use_template=False):
             if row.get("pass_af2", False):
                 targets.append(os.path.join(task_dir, AF2_SUBDIR, name))
             if row.get("pass_ptx", False):
-                targets.append(os.path.join(task_dir, PTX_SUBDIR, name))
-        if mode_used == "preview":
+                targets.append(os.path.join(task_dir, "passing-Protenix-Mini" if mode_used == "mini" else PTX_SUBDIR, name))
+        if mode_used == "preview" or (mode_used == "mini" and {"unscaled_i_pAE", "af2_easy_success"}.issubset(group.columns)):
             targets.append(os.path.join(task_dir, "server_preview_mode.png"))
-        else:
+        elif mode_used == "extended":
             decisions = group["ptx_use_template"].unique()
             suffixes = [""] if len(decisions) == 1 else [
                 "_with_template" if d else "_without_template" for d in decisions
@@ -712,17 +732,24 @@ def save_top_designs(p, configs, orig_seqs, use_template=False, plan=None):
         if mode_used == "preview":
             save_dir = process_preview_results(selected, configs.dump_dir, output_dir)
         else:
-            save_dir = process_extended_results(selected, configs.dump_dir, output_dir, orig_seqs, configs.eval)
+            save_dir = process_extended_results(selected, configs.dump_dir, output_dir, orig_seqs, configs.eval, mini_only=mode_used == "mini")
         meta = {"mode": "Extended" if mode_used == "extended" else "Preview"}
         if mode_used == "extended":
             values = group["ptx_use_template"].unique()
             meta["protenix"] = ("Mixed" if len(values) > 1 else
                                 "Protenix-Mini-Templ" if values[0] else "Protenix")
+        elif mode_used == "mini":
+            meta = {"mode": "Mini", "protenix": "Protenix-Mini",
+                    "mini_strict_success_rate": float(group["ptx_mini_success"].astype(bool).mean()),
+                    "difficulty": ("AF2-only; no mini calibration" if {"unscaled_i_pAE", "af2_easy_success"}.issubset(group.columns)
+                                   else "No AF2 or mini difficulty calibration")}
         with open(os.path.join(save_dir, "task_info.json"), "w") as f:
             json.dump(meta, f, indent=4)
         decisions = group["ptx_use_template"].unique() if mode_used == "extended" else [False]
+        if mode_used == "mini" and not {"unscaled_i_pAE", "af2_easy_success"}.issubset(group.columns):
+            continue
         if len(decisions) == 1:
-            save_difficulty_fig(group, mode_used, save_dir, bool(decisions[0]))
+            save_difficulty_fig(group, "preview" if mode_used == "mini" else mode_used, save_dir, bool(decisions[0]))
         else:
             for decision in decisions:
                 subset = group[group["ptx_use_template"] == decision].reset_index(drop=True)
@@ -890,6 +917,7 @@ def rerun_ptx(
     task_name: str,
     orig_seqs: list,
     configs_eval,
+    mini_only=False,
 ):
     """
     Rerun the full Protenix filter on a subset of designs and write outputs.
@@ -935,12 +963,14 @@ def rerun_ptx(
         "pdb_name_to_binder_seq_list": pdb_name_to_binder_seq_list,
     }
 
-    configs_eval.binder.eval_protenix_mini = False
-    configs_eval.binder.eval_protenix = True
+    configs_eval.binder.eval_protenix_mini = mini_only
+    configs_eval.binder.eval_protenix = not mini_only
     configs_eval.binder.eval_complex = False
     configs_eval.binder.eval_binder_monomer = False
     configs_eval.binder.use_binder_seq_list = True
     configs_eval.binder.tools.ptx_mini.N_step = 20
+    if mini_only:
+        configs_eval.binder.tools.ptx_mini.N_sample = 1
     configs_eval.binder.tools.ptx.N_step = 20
     configs_eval.binder.num_seqs = 1
 

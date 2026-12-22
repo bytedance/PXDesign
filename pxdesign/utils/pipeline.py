@@ -255,6 +255,7 @@ def trim_summary_df(df: pd.DataFrame) -> pd.DataFrame:
     ptx_cols = ["ptx_" + m for m in base_metrics]
     ptx_final_cols = ["ptx_final_" + m for m in base_metrics]
     ptx_mini_cols = ["ptx_mini_" + m for m in base_metrics]
+    ptx_mini_final_cols = ["ptx_mini_final_" + m for m in base_metrics]
     columns_to_keep = (
         [
             "rank",
@@ -264,6 +265,8 @@ def trim_summary_df(df: pd.DataFrame) -> pd.DataFrame:
             "af2_opt_success",
             "ptx_success",
             "ptx_basic_success",
+            "ptx_mini_success",
+            "ptx_mini_basic_success",
             "ptx_use_template",
             "pLDDT",
             "pTM",
@@ -280,6 +283,7 @@ def trim_summary_df(df: pd.DataFrame) -> pd.DataFrame:
         + ptx_cols
         + ptx_final_cols
         + ptx_mini_cols
+        + ptx_mini_final_cols
         + ["alpha", "beta", "loop", "Rg", "chosen_struct_type", "chosen_struct_path"]
     )
     existing_cols = [c for c in columns_to_keep if c in df.columns]
